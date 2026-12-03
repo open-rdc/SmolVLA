@@ -28,8 +28,13 @@ from __future__ import annotations
 import collections
 import math
 import os
+import time
 from pathlib import Path
 from typing import Optional
+
+# 起動が長いので段階ごとにログを出す(2026-12-03，NavVLA と同じ書き方)。ノードができる前は rclpy のロガーが使えないので print
+_T0 = time.monotonic()
+print("[smolvla_navigation] 起動 1/4: torch / lerobot(SmolVLA)を import 中…", flush=True)
 
 import cv2
 import numpy as np
@@ -38,6 +43,8 @@ import yaml
 
 from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+print(f"[smolvla_navigation] 起動 1/4: import 完了 ({time.monotonic() - _T0:.1f}s)", flush=True)
 
 import threading
 
@@ -270,11 +277,12 @@ class SmolVLANavigationNode(Node):
         # 重み(pretrained_model ディレクトリ)。空なら DEFAULT_CKPT(旧カメラ)。
         self.declare_parameter("ckpt_dir", "")
         ckpt_dir = str(self.get_parameter("ckpt_dir").value) or str(DEFAULT_CKPT)
+        self.get_logger().info(f"起動 2/4: モデルと重みを読み込み中… ({ckpt_dir})")
+        t = time.monotonic()
         self.model = SmolVLAModel(ckpt_dir=Path(ckpt_dir), num_steps=int(self.get_parameter("num_steps").value))
-        self.get_logger().info(f"weights: {ckpt_dir}")
         self.get_logger().info(
-            f"SmolVLA loaded. ODE=Heun法(2段2次) num_steps={self.model.num_steps} "
-            f"(速度場の評価 {self.model.nfe} 回/推論)"
+            f"起動 2/4: モデル読み込み完了 ({time.monotonic() - t:.1f}s, device={self.model.device})。"
+            f"Heun 法 {self.model.num_steps} ステップ(速度場の評価 {self.model.nfe} 回/推論)"
         )
 
         # --- 状態変数 ---
@@ -358,6 +366,11 @@ class SmolVLANavigationNode(Node):
         self.infer_timer = self.create_timer(
             self.interval_ms / 1000.0, self.inference_timer_callback, callback_group=self._infer_group
         )
+        # 最初の 1 回だけ出すログの印(画像・指示・推論が来たか，どこで待っているかが分かるように)
+        self._seen_image = self._seen_prompt = self._seen_infer = False
+        self.get_logger().info(
+            f"起動 4/4: 準備完了 (起動から {time.monotonic() - _T0:.1f}s)。/image_raw・/prompt・/autonomous を待っています"
+        )
 
 
     def init_nav_config(self, path: str) -> None:
@@ -394,9 +407,11 @@ class SmolVLANavigationNode(Node):
             self.visual_gyro = VisualGyro(min_resp=float(cfg.get("yaw_ctrl_min_resp", 0.2)))
         self.latest_bgr: Optional[np.ndarray] = None    # 元の大きさの画像(回る速さを測る帯を切り出す)
         self.latest_stamp: Optional[float] = None       # その画像のヘッダの時刻[s]
+        yc = (f"入(Kp {self.yaw_ctrl.kp}・Ki {self.yaw_ctrl.ki})" if self.yaw_ctrl is not None else "切")
         self.get_logger().info(
-            f"stop_path_m={self.stop_path_m} ({self.stop_path_sec} s), stop_hold={self.stop_hold.hold_sec}/"
-            f"{self.stop_hold.go_confirm_sec} s, yaw_ctrl={'on' if self.yaw_ctrl is not None else 'off'}"
+            f"起動 3/4: 制御の設定 — 止まる判定 {self.stop_path_sec} 秒先まで {self.stop_path_m} m 以内"
+            f"{'(無効)' if self.stop_path_m <= 0 else ''}，止まる予測の保持 {self.stop_hold.hold_sec} 秒・"
+            f"進む確認 {self.stop_hold.go_confirm_sec} 秒，回る速さの制御 {yc}"
         )
 
     # ---- callbacks ----------------------------------------------------
@@ -406,6 +421,10 @@ class SmolVLANavigationNode(Node):
         if self.yaw_ctrl is not None:  # 回る速さの制御のためた分・前の画像も持ち越さない
             self.yaw_ctrl.reset()
             self.visual_gyro.reset()
+        if bool(msg.data) != bool(self.autonomous_flag):
+            self.get_logger().info(
+                "自律走行 開始" + ("" if self._seen_image else "(まだ画像が来ていません)") if msg.data else "自律走行 停止(手動)"
+            )
         # 自律 OFF -> ON の立ち上がりで行動キューをリセット（前エピソードの残りを捨てる）。
         if msg.data and not self.autonomous_flag:
             self.model.reset()
@@ -417,6 +436,9 @@ class SmolVLANavigationNode(Node):
         self.autonomous_flag = msg.data
 
     def prompt_callback(self, msg: String) -> None:
+        if not self._seen_prompt:
+            self._seen_prompt = True
+            self.get_logger().info(f"最初の指示を受け取りました: \"{msg.data}\"")
         self.latest_prompt = msg.data
 
     def image_callback(self, msg: Image) -> None:
@@ -444,6 +466,9 @@ class SmolVLANavigationNode(Node):
 
         # infer() が期待する HWC・uint8・RGB・(224,224,3) の形で保存。
         self.latest_image = np.ascontiguousarray(resized)
+        if not self._seen_image:
+            self._seen_image = True
+            self.get_logger().info(f"最初の画像を受け取りました ({msg.width}x{msg.height} {msg.encoding})")
 
 
     # ---- 制御ループ（軽量・絶対に止めない）---------------------------
@@ -607,6 +632,11 @@ class SmolVLANavigationNode(Node):
         )
 
         # 今回のchunk(=今後10秒の予測、クリップ前の生値)をそのままRViz可視化用に publish。
+        if not self._seen_infer:
+            self._seen_infer = True
+            self.get_logger().info(
+                f"最初の推論が終わりました ({latency_sec * 1000:.0f} ms，指示 \"{prompt}\")。以後は [latency] を 1 秒おきに出します"
+            )
         self._publish_pred_path(chunk)
         # 止まる予測か: 先頭 stop_path_sec 秒ぶんの経路が今の位置から stop_path_m 以内(NavVLA の stop_path_m と同じ考え方)
         if self.stop_path_m > 0:

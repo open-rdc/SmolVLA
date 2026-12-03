@@ -20,8 +20,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
+
+# 起動を段階ごとにログに出す(2026-12-03)。ノードができる前は print
+_T0 = time.monotonic()
+print("[place_prompt_node] 起動 1/3: torch / PlaceNet を import 中…", flush=True)
 
 # PlaceNet の推論も (926, 512) の内積も1回あたり数ミリ秒しかない小さな処理で、
 # スレッド並列の同期コストが実処理を上回る。実測で estimate_current_node() は
@@ -42,6 +47,7 @@ import yaml  # noqa: E402
 # 環境変数が効くのは import 時のみなので、import 後の API でも明示的に1スレッドにする。
 torch.set_num_threads(1)
 cv2.setNumThreads(0)
+print(f"[place_prompt_node] 起動 1/3: import 完了 ({time.monotonic() - _T0:.1f}s)", flush=True)
 
 import rclpy
 from rclpy.node import Node
@@ -89,6 +95,12 @@ class PlacePromptNode(Node):
 
         self.toponav_min_score = float(self.cfg.get("toponav_min_score", 0.4))
 
+        cache = topomap_path.with_name(topomap_path.name + ".cache.npz")
+        self.get_logger().info(
+            f"起動 2/3: トポマップを読み込み中… ({topomap_path}，"
+            + ("キャッシュあり" if cache.exists() else "キャッシュなし: 初回は 20〜65 秒かかります") + ")"
+        )
+        t = time.monotonic()
         self.toponav = TopologicalNavigator(
             topomap_path=topomap_path,
             image_dir=image_dir,
@@ -101,7 +113,10 @@ class PlacePromptNode(Node):
             window_upper=int(self.cfg.get("toponav_window_upper", 1)),
             window_radius=int(self.cfg.get("toponav_window_radius", 2)),
         )
-        self.get_logger().info(f"Topomap loaded: nodes={len(self.toponav.nodes)} path={topomap_path}")
+        self.get_logger().info(
+            f"起動 2/3: トポマップ読み込み完了 ({time.monotonic() - t:.1f}s，{len(self.toponav.nodes)} ノード，"
+            f"指示 {len({n.instruction for n in self.toponav.nodes})} 種類)"
+        )
 
         self.latest_bgr: Optional[np.ndarray] = None
         self.last_published_instruction: Optional[str] = None
@@ -140,11 +155,13 @@ class PlacePromptNode(Node):
         interval_ms = int(self.cfg.get("interval_ms", 100))
         self.interval_sec = interval_ms / 1000.0
         self.timer = self.create_timer(interval_ms / 1000.0, self.timer_callback)
+        adv = f"{self.toponav_advance_m:.2f} m 進むごと" if self.toponav_advance_m > 0 else "毎回(従来どおり)"
         self.get_logger().info(
-            f"advance every {self.toponav_advance_m:.2f} m"
-            + (" (従来どおり毎回)" if self.toponav_advance_m <= 0 else "")
-            + f", hold_when_stopped={self.hold_when_stopped}, stop_latch={self.latch_enabled}"
+            f"起動 3/3: 準備完了 (起動から {time.monotonic() - _T0:.1f}s)。位置推定を前へ進めるのは {adv}，"
+            f"止まっている間は更新{'しない' if self.hold_when_stopped else 'する'}，"
+            f"止まれの指示を /cross まで保持{'する' if self.latch_enabled else 'しない'}。/image_raw を待っています"
         )
+        self._seen_image = False
         self._last_log_t: Optional[float] = None
 
     def _resolve(self, raw_path: str) -> Path:
@@ -159,6 +176,9 @@ class PlacePromptNode(Node):
                 throttle_duration_sec=5.0,
             )
             return
+        if not self._seen_image:
+            self._seen_image = True
+            self.get_logger().info(f"最初の画像を受け取りました ({msg.width}x{msg.height} {msg.encoding})。位置推定を始めます")
         self.latest_bgr = bgr
 
     def _now(self) -> float:
@@ -184,7 +204,7 @@ class PlacePromptNode(Node):
         self.toponav_current_index = None
         self.latch.forget_previous_index()
         self.reset_pending = True
-        self.get_logger().info(f"Toponav reset: node {prev} -> 次の画像で推定し直します")
+        self.get_logger().info(f"位置推定をやり直します(/toponav_reset): 今のノード {prev} を捨て，次の画像で全ノードから推定し直します")
 
     def _publish_prompt(self) -> None:
         """モデルに渡す指示(止まれの保持・/cross の後の指示を反映)を，変わったときだけ /prompt に出す"""
@@ -208,12 +228,19 @@ class PlacePromptNode(Node):
             if self.last_published_instruction is not None:
                 self._publish_prompt()
             return
+        was_reset, first = self.reset_pending, self.toponav_current_index is None
         self.reset_pending = False
 
         current_index, score = self.toponav.estimate_current_node(
             obs_bgr, advance=self.travel.take(self.toponav_advance_m)
         )
         current_node = self.toponav.nodes[current_index]
+        if was_reset or first:  # 最初の推定と，やり直した直後の推定は結果を必ず出す(どこにいると思っているかが分かるように)
+            self.get_logger().info(
+                f"{'やり直した' if was_reset else '最初の'}位置推定: ノード {current_index}/{len(self.toponav.nodes) - 1}，"
+                f"一致度 {score:.2f}{'(低い: 指示は切り替えません)' if score < self.toponav_min_score else ''}，指示 \"{current_node.instruction}\"",
+                throttle_duration_sec=1.0,
+            )
         self.current_node_pub.publish(Int32(data=int(current_node.node_id)))
         self.toponav_node_pub.publish(Int32(data=int(current_index)))
         self.toponav_score_pub.publish(Float32(data=float(score)))
