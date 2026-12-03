@@ -26,6 +26,8 @@ OmniVLA との違い（このチェックポイントの仕様）:
 from __future__ import annotations
 
 import collections
+import hashlib
+import json
 import math
 import os
 import time
@@ -266,6 +268,31 @@ class SmolVLAModel:
 # ══════════════════════════════════════════════════════════════════
 
 
+def weights_summary(ckpt_dir: Path) -> str:
+    """どの重みで動いているかを取り違えないための 1 行(2026-12-03)。学習の名前・ステップ・学習データ・大きさ・更新日時・md5 の先頭"""
+    ckpt_dir = ckpt_dir.resolve()
+    f = ckpt_dir / "model.safetensors"
+    parts = [f"重み: SmolVLA {ckpt_dir}"]
+    # outputs/train/<学習の名前>/checkpoints/<ステップ>/pretrained_model の形なら，名前とステップを出す
+    if ckpt_dir.parent.parent.name == "checkpoints":
+        parts.append(f"学習 {ckpt_dir.parent.parent.parent.name}・ステップ {ckpt_dir.parent.name}")
+    try:
+        cfg = json.loads((ckpt_dir / "train_config.json").read_text())
+        parts.append(f"学習データ {cfg.get('dataset', {}).get('repo_id', '?')}")
+    except Exception:
+        pass
+    if f.exists():
+        st = f.stat()
+        h = hashlib.md5()
+        with f.open("rb") as fp:
+            for b in iter(lambda: fp.read(1 << 24), b""):
+                h.update(b)
+        parts.append(
+            f"model.safetensors {st.st_size / 1e6:.0f} MB・更新 {time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}・md5 {h.hexdigest()[:8]}…"
+        )
+    return "，".join(parts)
+
+
 class SmolVLANavigationNode(Node):
     def __init__(self) -> None:
         super().__init__("smolvla_navigation")
@@ -284,6 +311,7 @@ class SmolVLANavigationNode(Node):
             f"起動 2/4: モデル読み込み完了 ({time.monotonic() - t:.1f}s, device={self.model.device})。"
             f"Heun 法 {self.model.num_steps} ステップ(速度場の評価 {self.model.nfe} 回/推論)"
         )
+        self.get_logger().info(weights_summary(Path(ckpt_dir)))
 
         # --- 状態変数 ---
         self.autonomous_flag = False
