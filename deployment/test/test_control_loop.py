@@ -79,7 +79,18 @@ def make_node(actions, step=0, k=0):
     n.get_parameter = lambda name: types.SimpleNamespace(value=params[name])
     n.cmd_vel_pub = mock.Mock()
     n.get_logger = lambda: mock.Mock()
-    n.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: None))
+    n.clock_sec = 0.0
+    n.get_clock = lambda: types.SimpleNamespace(
+        now=lambda: types.SimpleNamespace(to_msg=lambda: None, nanoseconds=int(n.clock_sec * 1e9))
+    )
+    # NavVLA から移した制御(既定は全部無効 = 従来どおり)
+    n.stop_path_m = 0.0
+    n.stop_hold = nav.StopHold(0.0, 0.0)
+    n._stop_pred = False
+    n.yaw_ctrl = None
+    n.visual_gyro = None
+    n.latest_bgr = None
+    n.latest_stamp = None
     return n
 
 
@@ -133,6 +144,40 @@ n = make_node({i: np.array([DX, 0.0], np.float32) for i in range(20)})
 n.autonomous_flag = False
 n.control_timer_callback()
 check("publish されない", not n.cmd_vel_pub.publish.called)
+
+print("=== 8. 止まる予測(stop_path_m)で止まり，保っている間は進む予測でも止まる ===")
+n = make_node({i: np.array([DX, 0.02], np.float32) for i in range(40)})
+n.stop_path_m = 0.1
+n.stop_hold = nav.StopHold(1.5, 1.0)
+n._stop_pred = True
+t = run(n)
+check("止まる予測 -> v=0, omega=0", t.linear.x == 0.0 and t.angular.z == 0.0)
+n._stop_pred = False
+vs = []
+for k in range(1, 12):                       # 0.2 秒ごとに進む予測が続く
+    n.clock_sec = k * DT
+    vs.append(run(n).linear.x)
+check("1.4 秒後まではまだ止まっている", all(v == 0.0 for v in vs[:7]), f"{vs[:7]}")
+check("1.6 秒後には動き出す(保つ 1.5 秒・進む確認 1.0 秒)", vs[7] > 0.0, f"{vs[7:9]}")
+
+print("=== 9. stop_path_m が 0 なら止まる予測でも止めない(従来どおり) ===")
+n = make_node({i: np.array([DX, 0.0], np.float32) for i in range(20)})
+n._stop_pred = True
+t = run(n)
+check("v はそのまま", abs(t.linear.x - V) < 1e-6, f"v={t.linear.x:.4f}")
+
+print("=== 10. 回る速さの制御: ω 優先の減速(外輪の指令が上限を超えないよう v を下げる)，目標の ω は dyaw/DT のまま ===")
+n = make_node({i: np.array([DX, 0.08], np.float32) for i in range(20)})
+n.yaw_ctrl = nav.YawRateController(kp=0.5, ki=1.0, wheel_max=0.98, tread=0.4615)
+n.visual_gyro = nav.VisualGyro()
+t = run(n)                                     # 画像が無いので測定なし -> P・I は 0，減速だけ
+check("omega = dyaw/DT(倍率なし)", abs(t.angular.z - 0.08 / DT) < 1e-6, f"omega={t.angular.z:.4f}")
+check("外輪の指令 v + |ω|T/2 = 0.98", abs(t.linear.x + abs(t.angular.z) * 0.4615 / 2 - 0.98) < 1e-6, f"v={t.linear.x:.4f}")
+
+print("=== 11. chunk_reach: 4.8 秒(24 ステップ)ぶんの経路で一番遠い点までの距離 ===")
+check("まっすぐ 0.2 m/step x 24", abs(nav.chunk_reach(np.tile([0.2, 0.0], (50, 1)), 4.8) - 4.8) < 1e-6)
+check("ほぼ動かない行動列は 0.1 m 以内", nav.chunk_reach(np.tile([0.002, 0.0], (50, 1)), 4.8) <= 0.1)
+check("25 ステップ目以降は見ない", abs(nav.chunk_reach(np.r_[np.zeros((24, 2)), np.tile([0.2, 0.0], (26, 1))], 4.8)) < 1e-9)
 
 print()
 print("FAILED:", fails if fails else "なし")

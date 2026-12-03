@@ -1,0 +1,26 @@
+# navigation_node の制御の設定・つくば(魚眼)。launch の nav_config で渡す(渡さなければどれも使わない)。
+# NavVLA(open-rdc/NavVLA feat/yaw-rate-control)の deployment/config/nav.yaml から移した値で，キーの名前と意味も同じ(2026-12-03)。
+# 根拠は vla-nav-experiments の EXPERIMENT_LOG(11/26〜12/03)。SmolVLA の実機ではまだ試していない
+linear_max_vel: 1.0
+angular_max_vel: 1.0
+
+# 予測した経路(stop_path_sec 秒ぶん = 行動 24 ステップを積分した経路)が今の位置からこの距離[m]以内なら止める。0 で無効。
+# OmniVLA-edge は 8 点(4.8 秒)の経路で同じ判定をしている。SmolVLA は 0.2 秒ごとの [dx, dyaw] なので同じ 4.8 秒ぶんを積分して比べる
+stop_path_m: 0.1
+stop_path_sec: 4.8
+# 止まる予測を保つ(stop_hold.py)。止まる予測が出たら stop_hold_sec 秒は止め，進む予測が go_confirm_sec 秒以上続いたときだけ動き出す。0 で無効
+stop_hold_sec: 1.5
+go_confirm_sec: 1.0
+
+# ω 優先の減速(外輪の指令 v+|ω|T/2 を yaw_ctrl_wheel_max 以下に。ドライバの linear_max.vel 1.0 で頭打ちになる)と，
+# カメラ画像の帯の横ずれで測った回る速さの PI(傾斜で流される分と回り不足を打ち消す)。yaw_rate_control.py。
+# 目標の ω は行動の dyaw/DT をそのまま使う(倍率は掛けない)。launch の use_pure_pursuit は false にすること
+# Kp 0.5・Ki 1.0: 実走行の再生試験で，回る割合 0.6〜1.0・遅れ 0.1〜0.35 秒のどれでも安定(Kp 1.0 は割合 0.85 以上で振動)
+yaw_ctrl_enable: true      # 戻すときは false(従来どおり dyaw/DT をそのまま送る)
+yaw_ctrl_kp: 0.5
+yaw_ctrl_ki: 1.0
+yaw_ctrl_i_max: 0.3          # I 項の上限[rad/s]
+yaw_ctrl_err_max_deg: 15.0   # 1 回に積む誤差の上限[°/s](画像の測り違いに引っ張られない)
+yaw_ctrl_wheel_max: 0.98     # 外輪の指令の上限[m/s]。0 で減速しない
+yaw_ctrl_tread: 0.4615       # 左右の車輪の間隔[m](icart_driver の ypspur.param の TREAD)
+yaw_ctrl_min_resp: 0.2       # 位相相関の応答がこれ未満なら測れないとする

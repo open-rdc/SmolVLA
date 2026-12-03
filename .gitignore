@@ -15,3 +15,6 @@ outputs/
 *.out
 *.log
 tb_*/
+
+# つくばのトポマップ(NavVLA の data/tsukuba_loop_step5_m03 を写して使う。31 MB の YAML と画像 40 MB)
+deployment/config/tsukuba_loop_step5_m03*/

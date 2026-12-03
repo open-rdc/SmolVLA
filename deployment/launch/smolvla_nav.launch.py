@@ -57,6 +57,19 @@ def generate_launch_description() -> LaunchDescription:
         description="true: 中央を正方形に切り出してから縮める(旧カメラ)。魚眼の重みは false",
     )
 
+    # --- NavVLA(つくばの実機)から移した制御の設定(2026-12-03)。空なら従来どおり ---
+    nav_config_arg = DeclareLaunchArgument(
+        "nav_config",
+        default_value="",
+        description="navigation_node の止まる判定・止まる予測の保持・回る速さの制御の yaml(deployment 基準，例 config/nav_tsukuba.yaml)。"
+        "空なら使わない。回る速さの制御を使うときは use_pure_pursuit:=false にすること",
+    )
+    toponav_config_arg = DeclareLaunchArgument(
+        "toponav_config",
+        default_value="config/topomap_nav.yaml",
+        description="place_prompt_node の設定 yaml(deployment 基準，例 config/topomap_nav_tsukuba.yaml)",
+    )
+
     # --- path_follower_node 側（経路追従）---
     use_pure_pursuit_arg = DeclareLaunchArgument(
         "use_pure_pursuit",
@@ -82,6 +95,7 @@ def generate_launch_description() -> LaunchDescription:
         name="place_prompt_node",
         output="screen",
         emulate_tty=True,
+        arguments=["--config", LaunchConfiguration("toponav_config")],
         condition=IfCondition(use_toponav),
     )
 
@@ -105,6 +119,9 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 "center_crop": ParameterValue(
                     LaunchConfiguration("center_crop"), value_type=bool
+                ),
+                "nav_config": ParameterValue(
+                    LaunchConfiguration("nav_config"), value_type=str
                 ),
             }
         ],
@@ -138,6 +155,8 @@ def generate_launch_description() -> LaunchDescription:
             num_steps_arg,
             ckpt_dir_arg,
             center_crop_arg,
+            nav_config_arg,
+            toponav_config_arg,
             use_pure_pursuit_arg,
             lookahead_distance_arg,
             path_timeout_sec_arg,

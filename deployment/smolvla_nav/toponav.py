@@ -2,6 +2,10 @@
 
 差分: TopologicalNode に `instruction`（現在ノードに紐づく言語指示）を追加。
 localization のアルゴリズム（Bayesian filter）自体は変更なし。
+
+2026-12-03: NavVLA の feat/yaw-rate-control から次を移した。
+  - NavVLA 形式のトポマップ(特徴を YAML に書き，指示のキーが prompt)もそのまま読む(つくばの tsukuba_loop_step5_m03 を変換せずに使う)
+  - estimate_current_node(image, advance): advance=False なら信念を前へ進めず観測だけで更新する
 """
 
 from __future__ import annotations
@@ -9,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+import json
 
 import cv2
 import numpy as np
@@ -76,8 +82,26 @@ class TopologicalNavigator:
         if not topomap_path.exists():
             raise FileNotFoundError(f"Topomap file not found: {topomap_path}")
 
+        # NavVLA 形式(特徴を YAML に書いたもの)は読むのに時間がかかる(つくばは 31 MB で 20〜65 秒)ので，
+        # 初回に読んだ結果を topomap.yaml.cache.npz に保存し，次からはそれを読む(NavVLA の toponav.py と同じ形式・同じ鍵)。
+        cache_path = topomap_path.with_name(topomap_path.name + ".cache.npz")
+        st = topomap_path.stat()
+        key = f"{st.st_size}:{st.st_mtime_ns}"
+        if cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as c:
+                    if str(c["key"]) == key:
+                        edges_all = json.loads(str(c["edges"]))
+                        nodes = [
+                            TopologicalNode(node_id=int(i), image_name=str(img), instruction=str(p), edges=tuple(e))
+                            for i, img, e, p in zip(c["ids"], c["images"], edges_all, c["prompts"])
+                        ]
+                        return nodes, np.asarray(c["features"], dtype=np.float32)
+            except Exception:
+                pass  # 壊れたキャッシュは読み直して作り直す
+
         with topomap_path.open("r", encoding="utf-8") as f:
-            topomap = yaml.safe_load(f) or {}
+            topomap = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
 
         raw_nodes = topomap.get("nodes", [])
         if not raw_nodes:
@@ -85,10 +109,16 @@ class TopologicalNavigator:
 
         # 特徴量(512次元 x ノード数)はYAMLに埋め込むとパースが極端に遅くなるため、
         # create_topomap.py が別ファイル(.npy)に保存したものを features_path 経由で読む。
+        # features_path が無ければ NavVLA 形式とみなし，各ノードの feature を読む。
         features_path = topomap.get("features_path")
-        if not features_path:
-            raise ValueError(f"Topomap must specify features_path: {topomap_path}")
-        feature_matrix = np.load(topomap_path.parent / features_path).astype(np.float32)
+        if features_path:
+            feature_matrix = np.load(topomap_path.parent / features_path).astype(np.float32)
+        else:
+            if any("feature" not in n for n in raw_nodes):
+                raise ValueError(f"Topomap must specify features_path or per-node feature: {topomap_path}")
+            feature_matrix = np.stack(
+                [np.asarray(n["feature"], dtype=np.float32).reshape(-1) for n in raw_nodes], axis=0
+            )
         if feature_matrix.shape[0] != len(raw_nodes):
             raise ValueError(
                 f"features_path row count ({feature_matrix.shape[0]}) != node count ({len(raw_nodes)})"
@@ -108,10 +138,26 @@ class TopologicalNavigator:
                 TopologicalNode(
                     node_id=int(raw_node["id"]),
                     image_name=str(raw_node["image"]),
-                    instruction=str(raw_node.get("instruction", "")),
+                    # SmolVLA 形式は instruction，NavVLA 形式は prompt
+                    instruction=str(raw_node.get("instruction", raw_node.get("prompt", ""))),
                     edges=edges,
                 )
             )
+        if not features_path:
+            try:
+                tmp = cache_path.with_name(cache_path.name + ".tmp.npz")
+                np.savez(
+                    tmp,
+                    key=np.array(key),
+                    ids=np.array([n.node_id for n in nodes], dtype=np.int64),
+                    images=np.array([n.image_name for n in nodes]),
+                    prompts=np.array([n.instruction for n in nodes]),
+                    features=feature_matrix.astype(np.float32),
+                    edges=np.array(json.dumps([list(n.edges) for n in nodes])),
+                )
+                tmp.replace(cache_path)
+            except OSError:
+                pass  # 書けない場所でも動きは同じ(毎回 YAML を読むだけ)
         return nodes, feature_matrix
 
     def _center_crop(self, image_bgr: np.ndarray) -> np.ndarray:
@@ -151,7 +197,14 @@ class TopologicalNavigator:
         self.belief = np.exp(-self.lambda1 * dists)
         self.belief /= self.belief.sum()
 
-    def _update_belief(self, query_feature: np.ndarray) -> None:
+    def _update_belief(self, query_feature: np.ndarray, advance: bool = True) -> None:
+        if advance:
+            self._predict()
+        # ===== Measurement ステップ：観測尤度でベイズ更新 =====
+        self.belief *= self._observation_likelihood(query_feature)
+        self.belief /= self.belief.sum()
+
+    def _predict(self) -> None:
         # ===== Prediction ステップ：遷移モデルで信念を前進方向に伝播 =====
         if self.window_lower < 0:
             conv_ind_l = abs(self.window_lower)
@@ -168,17 +221,19 @@ class TopologicalNavigator:
         if self.window_lower > 0:
             self.belief[: self.window_lower] = 0.0
 
-        # ===== Measurement ステップ：観測尤度でベイズ更新 =====
-        self.belief *= self._observation_likelihood(query_feature)
-        self.belief /= self.belief.sum()
+    def estimate_current_node(self, image_bgr: np.ndarray, advance: bool = True) -> Tuple[int, float]:
+        """画像から今のノードを推定する。advance=False なら信念を前へ進めず(予測を飛ばし)観測だけで更新する。
 
-    def estimate_current_node(self, image_bgr: np.ndarray) -> Tuple[int, float]:
+        2026-12-02(NavVLA): 予測は 1 回ごとに「とどまる/1 ノード進む」を半々にするので，動いていなくても毎秒 5 ノード進める。
+        屋根付きの道のように見分けにくい所で推定がロボットより先へ進む(11/29 の実機で 2 秒に 0.6 m しか
+        進まないのに 12 ノード先へ)。呼ぶ側が進んだ距離で advance を決める(place_prompt_node.py の toponav_advance_m)。
+        """
         query_feature = self.extract_feature(image_bgr)
 
         if self.belief is None:
             self._initialize_belief(query_feature)
         else:
-            self._update_belief(query_feature)
+            self._update_belief(query_feature, advance)
 
         best_index = int(np.argmax(self.belief))
         return best_index, self._windowed_mass(best_index)

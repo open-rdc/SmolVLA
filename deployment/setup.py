@@ -13,7 +13,10 @@ setup(
             [f"resource/{package_name}"],
         ),
         (f"share/{package_name}", ["package.xml"]),
-        (f"share/{package_name}/launch", ["launch/smolvla_nav.launch.py"]),
+        (
+            f"share/{package_name}/launch",
+            ["launch/smolvla_nav.launch.py", "launch/smolvla_nav_tsukuba.launch.py"],
+        ),
     ],
     install_requires=["setuptools"],
     zip_safe=True,

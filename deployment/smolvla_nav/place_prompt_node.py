@@ -5,6 +5,14 @@ navigation.py (SmolVLA) はすでに /image_raw(Image) と /prompt(String) を�
 このノードを navigation.py と並行起動するだけで、現在位置に応じた言語指示が自動的に切り替わる。
 
 NavVLA の navvla/navigation.py の init_toponav / update_toponav_goal のパターンを踏襲。
+
+2026-12-03: NavVLA の feat/yaw-rate-control(つくばの実機)から次を移した。どれも設定(topomap_nav*.yaml)で切り替える。既定は従来どおり。
+  - toponav_advance_m: 位置推定を前へ進めるのは，前に進めてからこの距離[m]以上進んだ更新だけ(観測は毎回)。距離は /cmd_vel の積分(travel_meter.py)
+  - toponav_hold_when_stopped: 自律で速度 0 を出している間は位置推定を更新しない
+  - stop_latch: 止まれの指示("stop" の語)を /cross まで保持し，/cross で次の指示に切り替える(prompt_latch.py)
+  - /toponav_reset(std_msgs/Empty): 位置推定をその場でやり直す
+  /prompt には保持・/cross を反映した指示(モデルに渡す指示)を出す。バグ取り用に NavVLA と同じ名前の
+  /toponav_node・/toponav_score・/effective_prompt も出す(bag の解析の道具をそのまま使えるように)。
 """
 
 from __future__ import annotations
@@ -37,11 +45,14 @@ cv2.setNumThreads(0)
 
 import rclpy
 from rclpy.node import Node
+from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Image
-from std_msgs.msg import Int32, String
+from std_msgs.msg import Bool, Empty, Float32, Int32, String
 
 from smolvla_nav.image_convert import image_msg_to_bgr
+from smolvla_nav.prompt_latch import PromptLatch
 from smolvla_nav.toponav import TopologicalNavigator
+from smolvla_nav.travel_meter import TravelMeter
 
 # THIS_DIR = smolvla_nav パッケージルート (config/, weights/ の基準)。
 # colcon install 後は __file__ が site-packages 配下になり parents[1] では
@@ -96,12 +107,44 @@ class PlacePromptNode(Node):
         self.last_published_instruction: Optional[str] = None
         self.toponav_current_index: Optional[int] = None
 
+        # --- NavVLA(つくばの実機)から移した仕組み。既定は従来どおり(どれも使わない) ---
+        # 位置推定を前へ進めるのは前に進めてから何 m 進んだ更新だけか(観測は毎回)。0 で従来どおり毎回。
+        # 11/29 の実機で屋根付きの道の人の列で推定だけ 12 ノード先へ進んだ対策(NavVLA は 0.25)
+        self.toponav_advance_m = float(self.cfg.get("toponav_advance_m", 0.0))
+        self.travel = TravelMeter(scale=float(self.cfg.get("cmd_distance_scale", 0.935)))
+        # 自律で速度 0 を出している間は位置推定を更新しない(遷移モデルで信念が前に流れ，停止ノードを抜けて勝手に走り出さないように)
+        self.hold_when_stopped = bool(self.cfg.get("toponav_hold_when_stopped", False))
+        # 止まれの指示を /cross まで保持する
+        self.latch_enabled = bool(self.cfg.get("stop_latch", False))
+        self.latch = PromptLatch(
+            node_prompts=[n.instruction for n in self.toponav.nodes],
+            cross_max_sec=float(self.cfg.get("cross_max_sec", 20.0)),
+            cross_release_sec=float(self.cfg.get("cross_release_sec", 3.0)),
+            log=lambda m: self.get_logger().info(m),
+        )
+        self.autonomous_flag = False
+        self.last_linear_vel: Optional[float] = None  # 最後に出た /cmd_vel の並進速度
+        self.reset_pending = False  # /toponav_reset の直後は止まっていても 1 回推定する
+
         self.image_sub = self.create_subscription(Image, "/image_raw", self.image_callback, 10)
+        self.autonomous_sub = self.create_subscription(Bool, "/autonomous", self.autonomous_callback, 10)
+        self.cmd_sub = self.create_subscription(Twist, "/cmd_vel", self.cmd_vel_callback, 10)
+        self.cross_sub = self.create_subscription(Empty, "/cross", self.cross_callback, 10)
+        self.reset_sub = self.create_subscription(Empty, "/toponav_reset", self.toponav_reset_callback, 10)
         self.prompt_pub = self.create_publisher(String, "/prompt", 10)
         self.current_node_pub = self.create_publisher(Int32, "/toponav/current_node", 10)
+        self.toponav_node_pub = self.create_publisher(Int32, "/toponav_node", 10)
+        self.toponav_score_pub = self.create_publisher(Float32, "/toponav_score", 10)
+        self.effective_prompt_pub = self.create_publisher(String, "/effective_prompt", 10)
 
         interval_ms = int(self.cfg.get("interval_ms", 100))
+        self.interval_sec = interval_ms / 1000.0
         self.timer = self.create_timer(interval_ms / 1000.0, self.timer_callback)
+        self.get_logger().info(
+            f"advance every {self.toponav_advance_m:.2f} m"
+            + (" (従来どおり毎回)" if self.toponav_advance_m <= 0 else "")
+            + f", hold_when_stopped={self.hold_when_stopped}, stop_latch={self.latch_enabled}"
+        )
         self._last_log_t: Optional[float] = None
 
     def _resolve(self, raw_path: str) -> Path:
@@ -118,14 +161,62 @@ class PlacePromptNode(Node):
             return
         self.latest_bgr = bgr
 
+    def _now(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def autonomous_callback(self, msg: Bool) -> None:
+        self.autonomous_flag = bool(msg.data)
+        # 保持は自律走行中だけ(手動に切り替えたら保持・横断をやめる)
+        self.latch.set_autonomous(self.autonomous_flag and self.latch_enabled)
+
+    def cmd_vel_callback(self, msg: Twist) -> None:
+        self.last_linear_vel = float(msg.linear.x)
+        self.travel.on_cmd(self._now(), msg.linear.x)
+
+    def cross_callback(self, msg: Empty) -> None:
+        self.latch.cross()
+        self._publish_prompt()
+
+    def toponav_reset_callback(self, msg: Empty) -> None:
+        """位置推定をその場でやり直す。信念を捨て，次の画像で全ノードとの近さから推定し直す"""
+        prev = self.toponav_current_index
+        self.toponav.reset()
+        self.toponav_current_index = None
+        self.latch.forget_previous_index()
+        self.reset_pending = True
+        self.get_logger().info(f"Toponav reset: node {prev} -> 次の画像で推定し直します")
+
+    def _publish_prompt(self) -> None:
+        """モデルに渡す指示(止まれの保持・/cross の後の指示を反映)を，変わったときだけ /prompt に出す"""
+        prompt = self.latch.effective_prompt()
+        self.effective_prompt_pub.publish(String(data=prompt))
+        if prompt == self.last_published_instruction:
+            return
+        self.last_published_instruction = prompt
+        self.prompt_pub.publish(String(data=prompt))
+        self.get_logger().info(f"[toponav] node={self.toponav_current_index} /prompt <- \"{prompt}\"")
+
     def timer_callback(self) -> None:
         obs_bgr = self.latest_bgr
         if obs_bgr is None:
             return
 
-        current_index, score = self.toponav.estimate_current_node(obs_bgr)
+        # 止まっていて位置推定を進めない間も /cross の後の時間は見る
+        self.latch.check_cross_timeout(bool(self.last_linear_vel), self.interval_sec, self._now())
+        stopped = self.hold_when_stopped and self.autonomous_flag and self.last_linear_vel == 0.0
+        if stopped and not self.reset_pending:
+            if self.last_published_instruction is not None:
+                self._publish_prompt()
+            return
+        self.reset_pending = False
+
+        current_index, score = self.toponav.estimate_current_node(
+            obs_bgr, advance=self.travel.take(self.toponav_advance_m)
+        )
         current_node = self.toponav.nodes[current_index]
         self.current_node_pub.publish(Int32(data=int(current_node.node_id)))
+        self.toponav_node_pub.publish(Int32(data=int(current_index)))
+        self.toponav_score_pub.publish(Float32(data=float(score)))
 
         below = score < self.toponav_min_score
         self.get_logger().debug(
@@ -136,16 +227,12 @@ class PlacePromptNode(Node):
 
         # 信頼度が低いときは instruction の切り替えを見送る（推定値のpublishは上で実施済み）
         if below:
-            return
-        if current_index == self.toponav_current_index:
+            if self.last_published_instruction is not None:
+                self._publish_prompt()
             return
         self.toponav_current_index = current_index
-
-        if current_node.instruction == self.last_published_instruction:
-            return
-        self.last_published_instruction = current_node.instruction
-        self.prompt_pub.publish(String(data=current_node.instruction))
-        self.get_logger().info(f"[toponav] node={current_node.node_id} /prompt <- \"{current_node.instruction}\"")
+        self.latch.set_prompt(current_node.instruction, current_index, self._now())
+        self._publish_prompt()
 
 
 def main() -> int:
@@ -160,8 +247,13 @@ def main() -> int:
     args = rclpy.utilities.remove_ros_args(sys.argv)[1:]
     parsed = parser.parse_args(args)
 
+    # 空なら既定，相対パスなら deployment(THIS_DIR)基準(launch の toponav_config から渡すため)
+    config_path = Path(parsed.config).expanduser() if parsed.config else THIS_DIR / "config" / "topomap_nav.yaml"
+    if not config_path.is_absolute():
+        config_path = THIS_DIR / config_path
+
     rclpy.init()
-    node = PlacePromptNode(Path(parsed.config))
+    node = PlacePromptNode(config_path)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

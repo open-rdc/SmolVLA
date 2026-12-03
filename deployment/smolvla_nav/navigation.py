@@ -13,6 +13,14 @@ OmniVLA との違い（このチェックポイントの仕様）:
 
 正規化(mean/std)・rename・tokenize は保存済みの preprocessor/postprocessor が
 自動でやってくれるので、こちらが用意するのは「生の」観測 dict だけでよい。
+
+2026-12-03: NavVLA の feat/yaw-rate-control(つくばの実機)から次を移した。パラメータ nav_config に渡した yaml で切り替える
+(渡さなければどれも使わず従来どおり)。キーの名前と意味は NavVLA の nav.yaml と同じ。
+  - stop_path_m: 予測した経路(4.8 秒ぶん)が今の位置からこの距離[m]以内なら止める
+  - stop_hold_sec / go_confirm_sec: 止まる予測を保つ(stop_hold.py)
+  - yaw_ctrl_enable: ω 優先の減速＋カメラで測った回る速さの PI(yaw_rate_control.py)。目標の ω は行動の dyaw/DT をそのまま使う(倍率なし)
+  これらは /smolvla_cmd_vel_raw に出す (v, ω) に掛かる。path_follower_node の Pure Pursuit は ω を置き換えるので，
+  回る速さの制御を使うときは use_pure_pursuit:=false にする(launch/smolvla_nav_tsukuba.launch.py)。
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
+import yaml
 
 from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
@@ -41,6 +50,9 @@ from nav_msgs.msg import Path as NavPath
 from sensor_msgs.msg import Image
 
 from smolvla_nav.image_convert import image_msg_to_bgr
+from smolvla_nav.pure_pursuit import integrate_path
+from smolvla_nav.stop_hold import StopHold
+from smolvla_nav.yaw_rate_control import VisualGyro, YawRateController, strip_of
 from std_msgs.msg import Bool, String
 
 
@@ -78,6 +90,22 @@ DEFAULT_NUM_STEPS = 4               # 0 なら上書きしない。チェック�
 # 直接実行する場合）だけ従来通り __file__ から逆算する。
 _env_repo_root = os.environ.get("SMOLVLA_REPO_ROOT")
 _REPO_ROOT = Path(_env_repo_root) if _env_repo_root else Path(__file__).resolve().parents[2]
+
+# nav_config の相対パスの基準(config/ のあるパッケージルート)。place_prompt_node.py の THIS_DIR と同じ決め方
+_env_pkg_root = os.environ.get("SMOLVLA_NAV_PKG_ROOT")
+_PKG_ROOT = Path(_env_pkg_root) if _env_pkg_root else Path(__file__).resolve().parents[1]
+
+
+def chunk_reach(chunk: np.ndarray, horizon_sec: float) -> float:
+    """行動列の先頭 horizon_sec 秒ぶんを経路に直したとき，今の位置から一番遠い点までの距離[m]。
+
+    NavVLA(OmniVLA-edge)の stop_path_m は「予測した 8 点(4.8 秒)が全部この距離以内なら止める」。
+    SmolVLA は 0.2 秒ごとの [dx_body, dyaw] なので，同じ 4.8 秒ぶん(24 ステップ)を積分して同じ量を出す。
+    """
+    n = max(1, int(round(horizon_sec / DT)))
+    poses = integrate_path(np.asarray(chunk)[:n])
+    return float(np.hypot(poses[:, 0], poses[:, 1]).max())
+
 
 # チェックポイントの場所（tar.gz を展開した先）
 # 旧: smolvla_orne_tc_ms_rec5_ckpt (残置してあるので戻す場合はここを書き換えるだけでよい)
@@ -279,6 +307,10 @@ class SmolVLANavigationNode(Node):
         self.angular_max_vel = 1.0
         self.interval_ms = 200                 # 制御周期 = DT(200ms) と揃える
 
+        # --- NavVLA(つくばの実機)から移した制御。nav_config の yaml で切り替える(空なら全部使わない) ---
+        self.declare_parameter("nav_config", "")
+        self.init_nav_config(str(self.get_parameter("nav_config").value))
+
         # --- 経路追従モード（復帰動作の実験用。既定は OFF = 従来の挙動）---
         # step_lookahead: chunk の K ステップ先の行動を使う。計画の先頭にある
         #   「まっすぐな前置き（不感帯）」を飛ばせるので、K を 0→5→10→15 と振ると
@@ -328,8 +360,52 @@ class SmolVLANavigationNode(Node):
         )
 
 
+    def init_nav_config(self, path: str) -> None:
+        """止まる判定・止まる予測の保持・回る速さの制御の設定を読む(キーは NavVLA の nav.yaml と同じ)"""
+        cfg: dict = {}
+        if path:
+            p = Path(path).expanduser()
+            if not p.is_absolute():
+                p = _PKG_ROOT / p
+            with p.open("r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+            self.get_logger().info(f"nav_config: {p}")
+        self.linear_max_vel = float(cfg.get("linear_max_vel", self.linear_max_vel))
+        self.angular_max_vel = float(cfg.get("angular_max_vel", self.angular_max_vel))
+        # 予測した経路(stop_path_sec 秒ぶん)が今の位置からこの距離[m]以内なら止める。0 で無効
+        self.stop_path_m = float(cfg.get("stop_path_m", 0.0))
+        self.stop_path_sec = float(cfg.get("stop_path_sec", 4.8))
+        # 止まる予測を保つ。止まる予測が出たら stop_hold_sec 秒は止め，進む予測が go_confirm_sec 秒以上続いたときだけ動き出す。どちらも 0 で無効
+        self.stop_hold = StopHold(float(cfg.get("stop_hold_sec", 0.0)), float(cfg.get("go_confirm_sec", 0.0)))
+        self._stop_pred = False   # 直近の推論の経路が止まる予測か(推論スレッドが書き，制御スレッドが読む)
+        # ω 優先の減速＋カメラで測った回る速さの PI。false で従来どおり
+        self.yaw_ctrl: Optional[YawRateController] = None
+        self.visual_gyro: Optional[VisualGyro] = None
+        if bool(cfg.get("yaw_ctrl_enable", False)):
+            self.yaw_ctrl = YawRateController(
+                kp=float(cfg.get("yaw_ctrl_kp", 0.5)),
+                ki=float(cfg.get("yaw_ctrl_ki", 1.0)),
+                i_max=float(cfg.get("yaw_ctrl_i_max", 0.3)),
+                err_max=math.radians(float(cfg.get("yaw_ctrl_err_max_deg", 15.0))),
+                wheel_max=float(cfg.get("yaw_ctrl_wheel_max", 0.98)),
+                tread=float(cfg.get("yaw_ctrl_tread", 0.4615)),
+                w_max=self.angular_max_vel,
+            )
+            self.visual_gyro = VisualGyro(min_resp=float(cfg.get("yaw_ctrl_min_resp", 0.2)))
+        self.latest_bgr: Optional[np.ndarray] = None    # 元の大きさの画像(回る速さを測る帯を切り出す)
+        self.latest_stamp: Optional[float] = None       # その画像のヘッダの時刻[s]
+        self.get_logger().info(
+            f"stop_path_m={self.stop_path_m} ({self.stop_path_sec} s), stop_hold={self.stop_hold.hold_sec}/"
+            f"{self.stop_hold.go_confirm_sec} s, yaw_ctrl={'on' if self.yaw_ctrl is not None else 'off'}"
+        )
+
     # ---- callbacks ----------------------------------------------------
     def autonomous_callback(self, msg: Bool) -> None:
+        self.stop_hold.reset()  # 自律を入れ直したら前の停止を持ち越さない
+        self._stop_pred = False
+        if self.yaw_ctrl is not None:  # 回る速さの制御のためた分・前の画像も持ち越さない
+            self.yaw_ctrl.reset()
+            self.visual_gyro.reset()
         # 自律 OFF -> ON の立ち上がりで行動キューをリセット（前エピソードの残りを捨てる）。
         if msg.data and not self.autonomous_flag:
             self.model.reset()
@@ -352,6 +428,9 @@ class SmolVLANavigationNode(Node):
                 throttle_duration_sec=5.0,
             )
             return
+        if self.yaw_ctrl is not None:
+            self.latest_bgr = bgr
+            self.latest_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
         # 3) 学習時と同じ形にして 224x224 に縮小する。center_crop なら先に中央を正方形にクロップ。
@@ -403,11 +482,28 @@ class SmolVLANavigationNode(Node):
         v = float(np.clip(float(speed_src[0]) / DT, -self.linear_max_vel, self.linear_max_vel))
         omega = float(selected[1]) / DT if selected is not None else 0.0
         omega = float(np.clip(omega, -self.angular_max_vel, self.angular_max_vel))
+        v, omega = self.apply_stop_and_yaw_ctrl(v, omega)
 
         cmd_vel = Twist()
         cmd_vel.linear.x = v
         cmd_vel.angular.z = omega
         self.cmd_vel_pub.publish(cmd_vel)
+
+    def apply_stop_and_yaw_ctrl(self, v: float, omega: float) -> tuple[float, float]:
+        """止まる判定(stop_path_m)・止まる予測の保持・回る速さの制御を (v, ω) に掛ける。どれも無効ならそのまま返す"""
+        stop_pred = self.stop_path_m > 0 and self._stop_pred
+        if self.stop_hold.update(self.get_clock().now().nanoseconds * 1e-9, stop_pred):
+            v, omega = 0.0, 0.0  # 止まる予測，または進む予測だが止まる予測を保っている間
+        if self.yaw_ctrl is None:
+            return v, omega
+        # カメラ画像の帯の横ずれから，前回の周期からの回る速さ[rad/s]を出す(測れないときは None)。止めるときも帯は更新する
+        w_meas = None
+        if self.latest_bgr is not None and self.latest_stamp is not None:
+            w_meas = self.visual_gyro.update(self.latest_stamp, strip_of(self.latest_bgr))
+        if v == 0.0 and omega == 0.0:
+            self.yaw_ctrl.reset()  # 止まる予測: そのまま止める
+            return 0.0, 0.0
+        return self.yaw_ctrl.step(v, omega, w_meas, DT)
 
     def _publish_pred_path(self, chunk: np.ndarray) -> None:
         """直近に推論したchunk（今後10秒分の予測）をそのまま base_link 基準の Path として publish。
@@ -512,6 +608,9 @@ class SmolVLANavigationNode(Node):
 
         # 今回のchunk(=今後10秒の予測、クリップ前の生値)をそのままRViz可視化用に publish。
         self._publish_pred_path(chunk)
+        # 止まる予測か: 先頭 stop_path_sec 秒ぶんの経路が今の位置から stop_path_m 以内(NavVLA の stop_path_m と同じ考え方)
+        if self.stop_path_m > 0:
+            self._stop_pred = chunk_reach(chunk, self.stop_path_sec) <= self.stop_path_m
 
         # 絶対時刻でそろえて集約（lerobot と同じロジック）:
         #  - 既に実行済み(ts < 現在step)は捨てる（推論中に経過したぶん）
