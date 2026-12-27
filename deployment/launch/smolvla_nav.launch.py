@@ -6,7 +6,8 @@
 use_toponav:=false で place_prompt_node を止め、navigation.py の固定プロンプトのみで動かせる。
 
 既定は魚眼・津田沼(2026-12-23，旧 smolvla_nav_tsukuba.launch.py の既定をここに移した):
-  ckpt_dir       v6 の 13 ep 目(smolvla_fisheye_tsudanuma_v6_e13_step426036)
+  ckpt_dir       回帰 v6 の 7 ep 目(smolvla_fisheye_tsudanuma_v6_reg_e7_step229404，2026-12-27〜)。行動側の計算は 1 回で num_steps は使わない
+                 旧: フローマッチング v6 の 13 ep 目(smolvla_fisheye_tsudanuma_v6_e13_step426036)。戻すときは ckpt_dir:= で渡す
   nav_config     config/nav_tsudanuma.yaml           止まる予測の保持・回る速さの制御(止まる判定は切る)
   toponav_config config/topomap_nav_tsudanuma.yaml   津田沼の最頻の指示の地図(言い換えは config/topomap_nav_tsudanuma_para.yaml)
   center_crop:=false        魚眼は切り出さない
@@ -59,7 +60,7 @@ def generate_launch_description() -> LaunchDescription:
 
     ckpt_dir_arg = DeclareLaunchArgument(
         "ckpt_dir",
-        default_value="/home/orne/ornebox_ws/src/SmolVLA/training/data/weight/smolvla_fisheye_tsudanuma_v6_e13_step426036/pretrained_model",
+        default_value="/home/orne/ornebox_ws/src/SmolVLA/training/data/weight/smolvla_fisheye_tsudanuma_v6_reg_e7_step229404/pretrained_model",
         description="SmolVLA の重み(pretrained_model ディレクトリ)。空なら旧カメラの既定",
     )
 

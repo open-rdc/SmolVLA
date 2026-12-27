@@ -145,7 +145,9 @@ class SmolVLAModel:
             self.policy.config.num_steps = num_steps
         self.num_steps = self.policy.config.num_steps
         # 推論時間はステップ数ではなく速度場の評価回数に比例する。Heun は1ステップ2評価。
-        self.nfe = self.num_steps * 2
+        # 回帰(action_head=regression)は行動側の計算が 1 回だけで，num_steps は使わない。
+        self.regression = getattr(self.policy.config, "action_head", "flow") == "regression"
+        self.nfe = 1 if self.regression else self.num_steps * 2
 
         self.policy.to(self.device).eval()
 
@@ -307,9 +309,14 @@ class SmolVLANavigationNode(Node):
         self.get_logger().info(f"起動 2/4: モデルと重みを読み込み中… ({ckpt_dir})")
         t = time.monotonic()
         self.model = SmolVLAModel(ckpt_dir=Path(ckpt_dir), num_steps=int(self.get_parameter("num_steps").value))
+        method = (
+            "回帰(行動側の計算 1 回/推論，num_steps は使わない)"
+            if self.model.regression
+            else f"Heun 法 {self.model.num_steps} ステップ(速度場の評価 {self.model.nfe} 回/推論)"
+        )
         self.get_logger().info(
             f"起動 2/4: モデル読み込み完了 ({time.monotonic() - t:.1f}s, device={self.model.device})。"
-            f"Heun 法 {self.model.num_steps} ステップ(速度場の評価 {self.model.nfe} 回/推論)"
+            f"{method}"
         )
         self.get_logger().info(weights_summary(Path(ckpt_dir)))
 
