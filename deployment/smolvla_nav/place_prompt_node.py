@@ -141,11 +141,28 @@ class PlacePromptNode(Node):
         self.last_linear_vel: Optional[float] = None  # 最後に出た /cmd_vel の並進速度
         self.reset_pending = False  # /toponav_reset の直後は止まっていても 1 回推定する
 
+        # --- 十字キーの指示(NavVLA の分岐路の実験から移した，2026-12-23) ---
+        # branch_buttons ノードが十字キー 左/上/右 を /branch_choice の "L"/"S"/"R" にする。branch_fixed_prompts の指示に替える。
+        # toponav_prompt_from_map: false なら位置推定はするが指示は地図から決めない(指示は十字キーだけ。止まれの保持も使わない)。
+        # true(既定)のまま押すと，次に地図の指示が変わるまでその指示になる
+        self.prompt_from_map = bool(self.cfg.get("toponav_prompt_from_map", True))
+        self.branch_fixed_prompts = {
+            str(k).upper()[:1]: str(v) for k, v in (self.cfg.get("branch_fixed_prompts") or {}).items()
+        }
+        # 地図から指示を決めないときの，十字キーを押すまでの指示
+        self.branch_prompt: Optional[str] = (
+            None if self.prompt_from_map else (str(self.cfg["branch_initial_prompt"]) if self.cfg.get("branch_initial_prompt") else None)
+        )
+        self.last_republish_t = 0.0
+        # 地図から指示を決めるとき: 押した時点の地図の指示。地図の指示がこれから変わるまで十字キーの指示を保つ
+        self.branch_override_map_prompt: Optional[str] = None
+
         self.image_sub = self.create_subscription(Image, "/image_raw", self.image_callback, 10)
         self.autonomous_sub = self.create_subscription(Bool, "/autonomous", self.autonomous_callback, 10)
         self.cmd_sub = self.create_subscription(Twist, "/cmd_vel", self.cmd_vel_callback, 10)
         self.cross_sub = self.create_subscription(Empty, "/cross", self.cross_callback, 10)
         self.reset_sub = self.create_subscription(Empty, "/toponav_reset", self.toponav_reset_callback, 10)
+        self.branch_sub = self.create_subscription(String, "/branch_choice", self.branch_choice_callback, 10)
         self.prompt_pub = self.create_publisher(String, "/prompt", 10)
         self.current_node_pub = self.create_publisher(Int32, "/toponav/current_node", 10)
         self.toponav_node_pub = self.create_publisher(Int32, "/toponav_node", 10)
@@ -161,6 +178,12 @@ class PlacePromptNode(Node):
             f"止まっている間は更新{'しない' if self.hold_when_stopped else 'する'}，"
             f"止まれの指示を /cross まで保持{'する' if self.latch_enabled else 'しない'}。/image_raw を待っています"
         )
+        if self.branch_fixed_prompts:
+            self.get_logger().info(
+                f"十字キーの指示: {self.branch_fixed_prompts}，"
+                + ("押すと次に地図の指示が変わるまでその指示" if self.prompt_from_map
+                   else f"指示は十字キーだけ(地図からは決めない)。押すまでは \"{self.branch_prompt}\"")
+            )
         self._seen_image = False
         self._last_log_t: Optional[float] = None
 
@@ -206,8 +229,39 @@ class PlacePromptNode(Node):
         self.reset_pending = True
         self.get_logger().info(f"位置推定をやり直します(/toponav_reset): 今のノード {prev} を捨て，次の画像で全ノードから推定し直します")
 
+    def branch_choice_callback(self, msg: String) -> None:
+        """十字キー: /branch_choice の L/S/R を branch_fixed_prompts の指示に替える"""
+        c = str(msg.data).strip().upper()[:1]
+        prompt = self.branch_fixed_prompts.get(c)
+        if not prompt:
+            self.get_logger().warn(f"/branch_choice '{msg.data}': branch_fixed_prompts に指示が無い(設定 {self.branch_fixed_prompts})")
+            return
+        self.get_logger().info(f"十字キー {c}: \"{prompt}\"")
+        if self.prompt_from_map:
+            self.branch_override_map_prompt = self.latch.latest_prompt if self.branch_override_map_prompt is None else self.branch_override_map_prompt
+            self.latch.set_prompt(prompt, self.toponav_current_index, self._now())
+        else:
+            self.branch_prompt = prompt
+        self._publish_prompt()
+
     def _publish_prompt(self) -> None:
         """モデルに渡す指示(止まれの保持・/cross の後の指示を反映)を，変わったときだけ /prompt に出す"""
+        if not self.prompt_from_map:
+            # 十字キーだけで指示を出す。navigation が後から起動しても受け取れるよう 1 秒ごとに出し直す
+            if self.branch_prompt is None:
+                return
+            prompt = self.branch_prompt
+            self.effective_prompt_pub.publish(String(data=prompt))
+            now = time.monotonic()
+            if prompt == self.last_published_instruction and now - self.last_republish_t < 1.0:
+                return
+            self.last_republish_t = now
+            changed = prompt != self.last_published_instruction
+            self.last_published_instruction = prompt
+            self.prompt_pub.publish(String(data=prompt))
+            if changed:
+                self.get_logger().info(f"[branch] node={self.toponav_current_index} /prompt <- \"{prompt}\"")
+            return
         prompt = self.latch.effective_prompt()
         self.effective_prompt_pub.publish(String(data=prompt))
         if prompt == self.last_published_instruction:
@@ -224,6 +278,8 @@ class PlacePromptNode(Node):
         # 止まっていて位置推定を進めない間も /cross の後の時間は見る
         self.latch.check_cross_timeout(bool(self.last_linear_vel), self.interval_sec, self._now())
         stopped = self.hold_when_stopped and self.autonomous_flag and self.last_linear_vel == 0.0
+        if not self.prompt_from_map:
+            self._publish_prompt()  # 十字キーの指示(押すまでは branch_initial_prompt)
         if stopped and not self.reset_pending:
             if self.last_published_instruction is not None:
                 self._publish_prompt()
@@ -258,6 +314,14 @@ class PlacePromptNode(Node):
                 self._publish_prompt()
             return
         self.toponav_current_index = current_index
+        if not self.prompt_from_map:
+            return  # 指示は十字キーだけ(位置推定の結果は上で出している)
+        if self.branch_override_map_prompt is not None:
+            if current_node.instruction == self.branch_override_map_prompt:
+                self._publish_prompt()
+                return  # 地図の指示が変わるまで十字キーの指示を保つ
+            self.get_logger().info(f"地図の指示が変わったので十字キーの指示をやめる: \"{current_node.instruction}\"")
+            self.branch_override_map_prompt = None
         self.latch.set_prompt(current_node.instruction, current_index, self._now())
         self._publish_prompt()
 

@@ -1,0 +1,38 @@
+# place_prompt_node の設定・津田沼の分岐路の実験用(2026-12-23，NavVLA nav_tsudanuma_branch.yaml と同じ使い方)。
+# topomap_nav_tsudanuma.yaml と同じ地図・位置推定で，指示だけ地図から決めない(十字キーだけ。止まれの保持も使わない)。
+#   ros2 launch smolvla_nav smolvla_nav.launch.py toponav_config:=config/topomap_nav_tsudanuma_branch.yaml
+# 起動直後の指示は branch_initial_prompt。十字キー 左/上/右 で branch_fixed_prompts の指示に替わる。Y で位置推定をやり直す
+topomap_path: config/smolvla_toponav_step5_freq/topomap.yaml
+topomap_image_dir: config/smolvla_toponav_step5_freq/images
+placenet_weight_path: weights/placenet.pt
+
+interval_ms: 200
+placenet_device: cpu
+toponav_crop_size: 0        # 魚眼は切り出さない(トポマップ作成時と揃える)
+
+# 観測の尤度の鋭さ。10/24 に津田沼で決めた値(NavVLA nav_tsudanuma.yaml と同じ。つくばは 12)
+toponav_delta: 5.0
+# 遷移窓 [lower, upper): 1周期(0.2秒)で「その場 or 1ノード前進」
+toponav_window_lower: 0
+toponav_window_upper: 2
+toponav_window_radius: 2
+toponav_min_score: 0.4      # ピーク±2ノードの確率の和がこれ未満なら指示を変えない
+
+# 位置推定を前へ進めるのは前に進めてから何 m 進んだ更新だけか(観測は毎回)。0 で従来どおり毎回(0.2 秒ごとに 1 ノードまで)。
+# 進んだ距離は /cmd_vel × cmd_distance_scale の積分(つくばと同じ値。NavVLA nav_tsudanuma.yaml も同じ)
+toponav_advance_m: 0.25
+cmd_distance_scale: 0.935
+# 自律で速度 0 を出している間は位置推定を更新しない(停止ノードを抜けて勝手に走り出さないように)。/toponav_reset の直後は 1 回推定する
+toponav_hold_when_stopped: true
+
+# 止まれの指示("stop" の語を含む指示)を /cross(std_msgs/Empty)まで保持し，/cross で次の指示に切り替える(prompt_latch.py)
+stop_latch: true
+cross_max_sec: 20.0         # /cross から渡る指示を出すのは，動いている時間でこの秒数まで
+cross_release_sec: 3.0      # トポマップを使わないとき用(このノードでは使われない)
+
+toponav_prompt_from_map: false
+branch_initial_prompt: Stop at the white line   # NavVLA と同じ。十字キーを押すまでの指示
+branch_fixed_prompts:
+  L: turn left
+  S: go straight
+  R: turn right

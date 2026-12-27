@@ -20,7 +20,7 @@ OmniVLA との違い（このチェックポイントの仕様）:
   - stop_hold_sec / go_confirm_sec: 止まる予測を保つ(stop_hold.py)
   - yaw_ctrl_enable: ω 優先の減速＋カメラで測った回る速さの PI(yaw_rate_control.py)。目標の ω は行動の dyaw/DT をそのまま使う(倍率なし)
   これらは /smolvla_cmd_vel_raw に出す (v, ω) に掛かる。path_follower_node の Pure Pursuit は ω を置き換えるので，
-  回る速さの制御を使うときは use_pure_pursuit:=false にする(launch/smolvla_nav_tsukuba.launch.py)。
+  回る速さの制御を使うときは use_pure_pursuit:=false にする(launch/smolvla_nav.launch.py の既定)。
 """
 
 from __future__ import annotations
