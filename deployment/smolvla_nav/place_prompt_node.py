@@ -144,7 +144,7 @@ class PlacePromptNode(Node):
         # --- 十字キーの指示(NavVLA の分岐路の実験から移した，2026-12-23) ---
         # branch_buttons ノードが十字キー 左/上/右 を /branch_choice の "L"/"S"/"R" にする。branch_fixed_prompts の指示に替える。
         # toponav_prompt_from_map: false なら位置推定はするが指示は地図から決めない(指示は十字キーだけ。止まれの保持も使わない)。
-        # true(既定)のまま押すと，次に地図の指示が変わるまでその指示になる
+        # true(既定)でも，十字キーを一度押したら false と同じ動きに切り替わり，次に十字キーを押すまでその指示を保つ(地図の指示には戻らない)
         self.prompt_from_map = bool(self.cfg.get("toponav_prompt_from_map", True))
         self.branch_fixed_prompts = {
             str(k).upper()[:1]: str(v) for k, v in (self.cfg.get("branch_fixed_prompts") or {}).items()
@@ -154,8 +154,6 @@ class PlacePromptNode(Node):
             None if self.prompt_from_map else (str(self.cfg["branch_initial_prompt"]) if self.cfg.get("branch_initial_prompt") else None)
         )
         self.last_republish_t = 0.0
-        # 地図から指示を決めるとき: 押した時点の地図の指示。地図の指示がこれから変わるまで十字キーの指示を保つ
-        self.branch_override_map_prompt: Optional[str] = None
 
         self.image_sub = self.create_subscription(Image, "/image_raw", self.image_callback, 10)
         self.autonomous_sub = self.create_subscription(Bool, "/autonomous", self.autonomous_callback, 10)
@@ -181,7 +179,7 @@ class PlacePromptNode(Node):
         if self.branch_fixed_prompts:
             self.get_logger().info(
                 f"十字キーの指示: {self.branch_fixed_prompts}，"
-                + ("押すと次に地図の指示が変わるまでその指示" if self.prompt_from_map
+                + ("押すと次に十字キーを押すまでその指示(地図の指示には戻らない)" if self.prompt_from_map
                    else f"指示は十字キーだけ(地図からは決めない)。押すまでは \"{self.branch_prompt}\"")
             )
         self._seen_image = False
@@ -238,14 +236,13 @@ class PlacePromptNode(Node):
             return
         self.get_logger().info(f"十字キー {c}: \"{prompt}\"")
         if self.prompt_from_map:
-            self.branch_override_map_prompt = self.latch.latest_prompt if self.branch_override_map_prompt is None else self.branch_override_map_prompt
-            self.latch.set_prompt(prompt, self.toponav_current_index, self._now())
-        else:
-            self.branch_prompt = prompt
+            self.prompt_from_map = False
+            self.get_logger().info("以後は十字キーの指示だけを使います(地図の指示・止まれの保持は使わない。戻すには起動し直す)")
+        self.branch_prompt = prompt
         self._publish_prompt()
 
     def _publish_prompt(self) -> None:
-        """モデルに渡す指示(止まれの保持・/cross の後の指示を反映)を，変わったときだけ /prompt に出す"""
+        """モデルに渡す指示(止まれの保持・/cross の後の指示を反映)を，変わったときと 1 秒ごとに /prompt に出す"""
         if not self.prompt_from_map:
             # 十字キーだけで指示を出す。navigation が後から起動しても受け取れるよう 1 秒ごとに出し直す
             if self.branch_prompt is None:
@@ -264,11 +261,16 @@ class PlacePromptNode(Node):
             return
         prompt = self.latch.effective_prompt()
         self.effective_prompt_pub.publish(String(data=prompt))
-        if prompt == self.last_published_instruction:
+        # navigation はモデルの読み込みで起動が遅く，最初の指示を取りこぼす。変わらなくても 1 秒ごとに出し直す(2026-12-29)
+        now = time.monotonic()
+        changed = prompt != self.last_published_instruction
+        if not changed and now - self.last_republish_t < 1.0:
             return
+        self.last_republish_t = now
         self.last_published_instruction = prompt
         self.prompt_pub.publish(String(data=prompt))
-        self.get_logger().info(f"[toponav] node={self.toponav_current_index} /prompt <- \"{prompt}\"")
+        if changed:
+            self.get_logger().info(f"[toponav] node={self.toponav_current_index} /prompt <- \"{prompt}\"")
 
     def timer_callback(self) -> None:
         obs_bgr = self.latest_bgr
@@ -316,12 +318,6 @@ class PlacePromptNode(Node):
         self.toponav_current_index = current_index
         if not self.prompt_from_map:
             return  # 指示は十字キーだけ(位置推定の結果は上で出している)
-        if self.branch_override_map_prompt is not None:
-            if current_node.instruction == self.branch_override_map_prompt:
-                self._publish_prompt()
-                return  # 地図の指示が変わるまで十字キーの指示を保つ
-            self.get_logger().info(f"地図の指示が変わったので十字キーの指示をやめる: \"{current_node.instruction}\"")
-            self.branch_override_map_prompt = None
         self.latch.set_prompt(current_node.instruction, current_index, self._now())
         self._publish_prompt()
 
