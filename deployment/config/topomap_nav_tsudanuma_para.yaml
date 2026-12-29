@@ -31,8 +31,8 @@ stop_latch: true
 cross_max_sec: 20.0         # /cross から渡る指示を出すのは，動いている時間でこの秒数まで
 cross_release_sec: 3.0      # トポマップを使わないとき用(このノードでは使われない)
 
-# 十字キーの指示(2026-12-23，NavVLA nav_tsudanuma_branch.yaml の branch_fixed_prompts と同じ)。launch の use_branch_buttons:=true(既定)で使う。
-# 押すと，次に地図の指示が変わるまでその指示になる。消すと十字キーは効かない
+# 十字キーの指示(2026-12-23，NavVLA nav_tsudanuma_branch.yaml の branch_fixed_prompts と同じ)。launch の use_branch_buttons:=true のときだけ使う(既定は false)。
+# 押すと，次に十字キーを押すまでその指示を保つ(地図の指示・止まれの保持には戻らない。戻すには起動し直す)。消すと十字キーは効かない
 branch_fixed_prompts:
   L: turn left
   S: go straight

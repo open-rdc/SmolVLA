@@ -9,13 +9,13 @@ use_toponav:=false で place_prompt_node を止め、navigation.py の固定プ�
   ckpt_dir       回帰 v6 の 7 ep 目(smolvla_fisheye_tsudanuma_v6_reg_e7_step229404，2026-12-27〜)。行動側の計算は 1 回で num_steps は使わない
                  旧: フローマッチング v6 の 13 ep 目(smolvla_fisheye_tsudanuma_v6_e13_step426036)。戻すときは ckpt_dir:= で渡す
   nav_config     config/nav_tsudanuma.yaml           止まる予測の保持・回る速さの制御(止まる判定は切る)
-  toponav_config config/topomap_nav_tsudanuma.yaml   津田沼の最頻の指示の地図(言い換えは config/topomap_nav_tsudanuma_para.yaml)
+  toponav_config config/topomap_nav_tsudanuma_para.yaml   津田沼の言い換えの指示の地図(2026-12-29〜。元の最頻の指示は config/topomap_nav_tsudanuma.yaml)
   center_crop:=false        魚眼は切り出さない
   use_pure_pursuit:=false   ω は行動の dyaw/DT をそのまま使い，回る速さの制御(PI)で実際の回り方を合わせる
                             (Pure Pursuit は ω を置き換えるので，true にすると回る速さの制御が効かない)
 つくば: nav_config:=config/nav_tsukuba.yaml toponav_config:=config/topomap_nav_tsukuba_seen.yaml ckpt_dir:=<つくばの重み>
-十字キー 左/上/右 で "turn left"/"go straight"/"turn right" の指示を出せる(use_branch_buttons，次に地図の指示が変わるまで)。
-  指示を十字キーだけで出す(分岐路の実験): toponav_config:=config/topomap_nav_tsudanuma_branch.yaml
+十字キーは既定では効かない(2026-12-29)。use_branch_buttons:=true で 左/上/右 が "turn left"/"go straight"/"turn right" の指示になる(次に十字キーを押すまで保つ。地図の指示には戻らない)。
+  指示を十字キーだけで出す(分岐路の実験): use_branch_buttons:=true toponav_config:=config/topomap_nav_tsudanuma_branch.yaml
 旧カメラ: ckpt_dir:="" center_crop:=true nav_config:="" toponav_config:=config/topomap_nav.yaml use_pure_pursuit:=true
 
 カメラはこのlaunchでは起動しない。/image_raw は icart_driver 側の usb_cam_node が配信する
@@ -79,14 +79,14 @@ def generate_launch_description() -> LaunchDescription:
     )
     toponav_config_arg = DeclareLaunchArgument(
         "toponav_config",
-        default_value="config/topomap_nav_tsudanuma.yaml",
+        default_value="config/topomap_nav_tsudanuma_para.yaml",
         description="place_prompt_node の設定 yaml(deployment 基準，例 config/topomap_nav_tsukuba.yaml)",
     )
 
     # --- 十字キーの指示(2026-12-23，NavVLA の branch_buttons を移した) ---
     use_branch_buttons_arg = DeclareLaunchArgument(
         "use_branch_buttons",
-        default_value="true",
+        default_value="false",  # 2026-12-29: 十字キーは使わないので切る(本人)
         description="true: 十字キー 左/上/右 を /branch_choice にする branch_buttons_node を起動する。"
         "指示は toponav_config の branch_fixed_prompts(無ければ押しても効かない)",
     )
